@@ -137,6 +137,7 @@ O deploy sai do **push de uma tag `v*`** (`.github/workflows/deploy.yml`) — ne
 
 - **Secrets necessários** (hoje **não** estão configurados no repositório; o workflow falha até serem criados em Settings → Secrets and variables → Actions): `SUPABASE_ACCESS_TOKEN`, `SUPABASE_PROJECT_REF`, `SUPABASE_DB_PASSWORD`.
 - **Environment `production`**: crie em Settings → Environments e, se quiser aprovação manual a cada deploy, marque "Required reviewers". Recomendado: `db push` em produção não tem volta (não há migrations `Down`).
+- **Antes do primeiro deploy por tag — histórico de migrations**: as migrations foram aplicadas à mão (SQL Editor ou `db push`). Se o histórico do Supabase estiver vazio, o primeiro `supabase db push --yes` tenta reaplicar as 27 migrations em produção e pode falhar no meio ou duplicar objetos. Confira com `supabase migration list --linked` e, se faltar histórico, registre as já aplicadas com `supabase migration repair --status applied <versão>` antes de criar a primeira tag nova.
 - **Função nova**: adicione o nome ao laço do passo "Implantar Edge Functions" no workflow.
 - O deploy manual por CLI (`supabase functions deploy <name>`, `supabase db push --linked`, SQL Editor) continua possível como alternativa.
 
