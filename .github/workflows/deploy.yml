@@ -1,0 +1,110 @@
+# Deploy do Moneta, disparado SOMENTE por push de tag `v*` (tag anotada criada
+# pelo Ḫprj no commit `release:`). Nenhum outro gatilho: push de branch e PR
+# não executam este workflow.
+#
+# Secrets (Settings -> Secrets and variables -> Actions; de preferência no
+# Environment `production`):
+#   SUPABASE_ACCESS_TOKEN  token pessoal da CLI do Supabase
+#   SUPABASE_PROJECT_REF   ref do projeto (ex.: abcdefghijklmnopqrst)
+#   SUPABASE_DB_PASSWORD   senha do banco, exigida por `supabase link`/`db push`
+#
+# Aprovação manual: o job `deploy-supabase` usa `environment: production`.
+# Para exigir aprovação a cada execução, configure "Required reviewers" no
+# Environment `production` (Settings -> Environments).
+name: Deploy
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-moneta
+  cancel-in-progress: false
+
+jobs:
+  conferencia:
+    name: Conferência
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Commit da tag precisa estar na branch padrão
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          git fetch origin "$DEFAULT_BRANCH"
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" "origin/$DEFAULT_BRANCH"; then
+            echo "::error::O commit $GITHUB_SHA (tag $GITHUB_REF_NAME) não está em $DEFAULT_BRANCH; deploy recusado."
+            exit 1
+          fi
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+
+      - uses: denoland/setup-deno@22d081ff2d3a40755e97629de92e3bcbfa7cf2ed # v2.0.5
+        with:
+          deno-version: v2.x
+
+      - name: Instalar dependências do app
+        working-directory: app
+        run: npm ci
+
+      - name: Testes do app (Vitest)
+        working-directory: app
+        run: npm test
+
+      - name: Typecheck e build do app
+        working-directory: app
+        run: npm run build
+
+      - name: Testes das Edge Functions (Deno)
+        run: deno test supabase/functions/analyze-expenses/ supabase/functions/_shared/
+
+      # O app é estático (dist/) e o repositório ainda não tem host definido.
+      # Por ora só verificamos o build e anexamos dist/ ao workflow; a
+      # publicação do app entra quando houver host.
+      - name: Anexar dist/ como artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: moneta-app-dist
+          path: app/dist/
+          if-no-files-found: error
+
+  deploy-supabase:
+    name: Deploy Supabase
+    needs: conferencia
+    runs-on: ubuntu-latest
+    environment: production
+    env:
+      SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+      SUPABASE_DB_PASSWORD: ${{ secrets.SUPABASE_DB_PASSWORD }}
+      SUPABASE_PROJECT_REF: ${{ secrets.SUPABASE_PROJECT_REF }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: supabase/setup-cli@689adcfb80d947100a1eab127289b97d1fb07b13 # v3.2.0
+        with:
+          version: latest
+
+      - name: Linkar o projeto
+        run: supabase link --project-ref "$SUPABASE_PROJECT_REF"
+
+      # Migrations antes das funções: as funções podem depender do schema novo.
+      - name: Aplicar migrations
+        run: supabase db push --yes
+
+      # Todas usam --no-verify-jwt (autenticam por secret de webhook/worker,
+      # não pelo JWT do Supabase). `_shared` é código compartilhado, não função.
+      - name: Implantar Edge Functions
+        run: |
+          for fn in analyze-expenses notify-pending-review process-receipts telegram-ingest; do
+            supabase functions deploy "$fn" --no-verify-jwt
+          done

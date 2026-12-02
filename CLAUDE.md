@@ -131,6 +131,15 @@ The backend half of this repo has no `package.json`, no build step and no linter
 - [x] App UI in `app/` — read-only screens over the views and tables, plus one guarded write: approving/rejecting a taxonomy candidate via `review_taxonomy_candidate()`
 - [x] Promote `taxonomy_notes` from reports into candidate `behavior_tags` / `categories` rows (migrations `20260930000007`/`20260930000008`; worker wiring in `analyze-expenses`; review via `/taxonomia` on Telegram or the app's Taxonomia tab)
 
+## Deploy
+
+O deploy sai do **push de uma tag `v*`** (`.github/workflows/deploy.yml`) — nenhum outro gatilho. Fluxo: (1) conferência — o commit da tag precisa estar na branch padrão; roda `npm test` e `npm run build` em `app/` e `deno test` das Edge Functions; anexa `dist/` como artifact; (2) job `deploy-supabase` (`environment: production`) — `supabase link`, `supabase db push` (migrations) e `supabase functions deploy --no-verify-jwt` das 4 funções, nessa ordem. O app estático **não** é publicado (sem host definido); entra quando houver host.
+
+- **Secrets necessários** (hoje **não** estão configurados no repositório; o workflow falha até serem criados em Settings → Secrets and variables → Actions): `SUPABASE_ACCESS_TOKEN`, `SUPABASE_PROJECT_REF`, `SUPABASE_DB_PASSWORD`.
+- **Environment `production`**: crie em Settings → Environments e, se quiser aprovação manual a cada deploy, marque "Required reviewers". Recomendado: `db push` em produção não tem volta (não há migrations `Down`).
+- **Função nova**: adicione o nome ao laço do passo "Implantar Edge Functions" no workflow.
+- O deploy manual por CLI (`supabase functions deploy <name>`, `supabase db push --linked`, SQL Editor) continua possível como alternativa.
+
 ## Versão
 
 O `package.json` da raiz existe **só** para guardar `version` — o Ḫprj lê a versão dali e bumpa a cada item mergeado (mudança só de docs = patch). Não tem scripts nem dependências: não rode `npm install` na raiz. O build, o lint e os testes que existem vivem em `app/` (ver a seção de comandos acima); o resto do repositório continua sem build.

@@ -15,6 +15,8 @@ No dashboard do Supabase, abra **SQL Editor** e execute os arquivos de `migratio
 
 Alternativamente, com a [CLI do Supabase](https://supabase.com/docs/guides/local-development/cli/getting-started) instalada e o projeto linkado (`supabase link`), rode `supabase db push`.
 
+Em produção, o caminho padrão é o workflow `.github/workflows/deploy.yml`: um push de tag `v*` aplica as migrations (`supabase db push`) e implanta as Edge Functions. Requer os secrets `SUPABASE_ACCESS_TOKEN`, `SUPABASE_PROJECT_REF` e `SUPABASE_DB_PASSWORD` e o Environment `production` (ver "Deploy" no `CLAUDE.md`). Os comandos manuais acima seguem válidos.
+
 ## O que é criado
 
 - **`payment_methods`** — cartões/contas usados nas despesas.
