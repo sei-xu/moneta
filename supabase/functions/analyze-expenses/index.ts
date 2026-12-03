@@ -7,6 +7,10 @@
 //                          period_start/period_end) and stores one report
 //   {"mode":"followups"} → runs every due scheduled_analyses row, each with
 //                          the prompt a previous report wrote for it
+//   {"mode":"tagging"}   → applies approved behavior_tags to the expenses of a
+//                          window (default: last 28 days; accepts
+//                          period_start/period_end for a backfill). The weekly
+//                          mode also runs it, after the report is stored
 //
 // The model never queries the database: get_analysis_context pre-aggregates
 // the period and the whole context goes in a single request, with no
@@ -29,11 +33,21 @@ import {
   previousIsoWeek,
   taxonomyCandidatesFrom,
 } from "./analysis.ts";
+import {
+  buildTaggingPrompt,
+  chunk,
+  parseTaggingResult,
+  type TaggableExpense,
+  type TaggableTag,
+  TAGGING_SCHEMA,
+} from "./tagging.ts";
 
 const BOT_TOKEN = Deno.env.get("TELEGRAM_BOT_TOKEN")!;
 const CHAT_ID = Deno.env.get("TELEGRAM_ALLOWED_CHAT_IDS")!.split(",")[0].trim();
 const MAX_FOLLOWUPS = Number(Deno.env.get("ANALYSIS_MAX_FOLLOWUPS") ?? "3");
 const MAX_RETRIES = Number(Deno.env.get("ANALYSIS_MAX_RETRIES") ?? "3");
+const TAGGING_BATCH_SIZE = Number(Deno.env.get("ANALYSIS_TAGGING_BATCH") ?? "40");
+const TAGGING_WINDOW_DAYS = Number(Deno.env.get("ANALYSIS_TAGGING_WINDOW_DAYS") ?? "28");
 
 const supabase = createClient(
   Deno.env.get("SUPABASE_URL")!,
@@ -86,10 +100,13 @@ async function tg(method: string, payload: Record<string, unknown>) {
 // must not cost the whole week. Retries stay short: the function has a wall
 // clock, and a provider that is still down after a few seconds will be
 // retried by the next cron tick anyway.
-async function runModel(
+async function callModel<T>(
   provider: Provider,
   prompt: string,
-): Promise<AnalysisResult> {
+  schemaName: string,
+  schema: object,
+  parse: (content: string) => T,
+): Promise<T> {
   let lastError = "";
 
   for (let attempt = 0; attempt < MAX_RETRIES; attempt++) {
@@ -108,7 +125,7 @@ async function runModel(
         messages: [{ role: "user", content: prompt }],
         response_format: {
           type: "json_schema",
-          json_schema: { name: "analysis", schema: ANALYSIS_SCHEMA, strict: true },
+          json_schema: { name: schemaName, schema, strict: true },
         },
       }),
     });
@@ -119,7 +136,7 @@ async function runModel(
       if (typeof content !== "string") {
         throw new Error(`analysis model returned no content: ${JSON.stringify(body)}`);
       }
-      return parseAnalysis(content);
+      return parse(content);
     }
 
     lastError = `HTTP ${res.status}: ${await res.text()}`;
@@ -128,6 +145,10 @@ async function runModel(
   }
 
   throw new Error(`analysis model ${lastError}`);
+}
+
+function runModel(provider: Provider, prompt: string): Promise<AnalysisResult> {
+  return callModel(provider, prompt, "analysis", ANALYSIS_SCHEMA, parseAnalysis);
 }
 
 async function fetchContext(period: Period): Promise<unknown> {
@@ -315,6 +336,79 @@ async function promoteTaxonomyCandidates(
   return promoted;
 }
 
+interface ExpenseRow {
+  id: string;
+  transaction_time: string;
+  merchant: string | null;
+  amount: number;
+  notes: string | null;
+  categories: { name: string } | null;
+  expense_items: { description: string }[] | null;
+}
+
+/**
+ * Applies approved behavior tags to the expenses of a window. Re-running a
+ * window is harmless: a (expense, tag) pair that already exists is left
+ * untouched (ignoreDuplicates), so neither a repeat nor a later manual
+ * correction of confidence/reasoning is overwritten. The cost of that is that
+ * deleting a wrong row by hand lets the next run re-propose it.
+ */
+async function tagExpenses(
+  windowStart: string,
+  windowEnd: string,
+  provider: Provider,
+): Promise<{ tags: number; expenses: number; applied: number }> {
+  const { data: tagRows, error: tagError } = await supabase
+    .from("behavior_tags")
+    .select("id, slug, name, description, trigger_pattern, example_items")
+    .eq("status", "approved");
+  if (tagError) throw new Error(`approved tags query failed: ${tagError.message}`);
+
+  const tags = (tagRows ?? []) as (TaggableTag & { id: string })[];
+  if (tags.length === 0) return { tags: 0, expenses: 0, applied: 0 };
+  const tagIdBySlug = new Map(tags.map((t) => [t.slug, t.id]));
+
+  const { data: expenseRows, error: expenseError } = await supabase
+    .from("expenses")
+    .select(
+      "id, transaction_time, merchant, amount, notes, categories(name), expense_items(description)",
+    )
+    .gte("transaction_time", `${windowStart}T00:00:00Z`)
+    .lt("transaction_time", new Date(Date.parse(`${windowEnd}T00:00:00Z`) + 86_400_000).toISOString())
+    .order("transaction_time");
+  if (expenseError) throw new Error(`expenses query failed: ${expenseError.message}`);
+
+  const expenses: TaggableExpense[] = ((expenseRows ?? []) as unknown as ExpenseRow[]).map((e) => ({
+    id: e.id,
+    transaction_time: e.transaction_time,
+    merchant: e.merchant,
+    amount: e.amount,
+    category: e.categories?.name ?? null,
+    notes: e.notes,
+    items: (e.expense_items ?? []).map((i) => i.description),
+  }));
+
+  let applied = 0;
+  for (const batch of chunk(expenses, TAGGING_BATCH_SIZE)) {
+    const matches = await callModel(
+      provider,
+      buildTaggingPrompt(tags, batch),
+      "tagging",
+      TAGGING_SCHEMA,
+      (content) => parseTaggingResult(content, tagIdBySlug, new Set(batch.map((e) => e.id))),
+    );
+    if (matches.length === 0) continue;
+
+    const { error } = await supabase
+      .from("expense_behavior_tags")
+      .upsert(matches, { onConflict: "expense_id,behavior_tag_id", ignoreDuplicates: true });
+    if (error) throw new Error(`expense_behavior_tags upsert failed: ${error.message}`);
+    applied += matches.length;
+  }
+
+  return { tags: tags.length, expenses: expenses.length, applied };
+}
+
 async function notify(result: AnalysisResult, period: Period): Promise<boolean> {
   const text = notificationMessage(result, period);
   if (!text) return false;
@@ -403,12 +497,32 @@ Deno.serve(async (req) => {
       return Response.json(await runDueFollowUps(provider, now));
     }
 
+    if (body.mode === "tagging") {
+      const end = body.period_end ?? now.toISOString().slice(0, 10);
+      const start = body.period_start ??
+        new Date(Date.parse(`${end}T00:00:00Z`) - TAGGING_WINDOW_DAYS * 86_400_000)
+          .toISOString().slice(0, 10);
+      return Response.json({ window: { start, end }, ...(await tagExpenses(start, end, provider)) });
+    }
+
     const period: Period = body.period_start && body.period_end
       ? { start: body.period_start, end: body.period_end }
       : previousIsoWeek(now);
 
     const outcome = await runAnalysis(period, "weekly", provider, null, now);
-    return Response.json({ period, ...outcome });
+
+    // Tagging is a bonus step: a failure here must not turn a stored,
+    // already-notified weekly report into a 500 the cron would retry.
+    let tagging: unknown;
+    try {
+      const windowStart = new Date(Date.parse(`${period.end}T00:00:00Z`) - TAGGING_WINDOW_DAYS * 86_400_000)
+        .toISOString().slice(0, 10);
+      tagging = await tagExpenses(windowStart, period.end, provider);
+    } catch (err) {
+      console.error("tagging failed:", err);
+      tagging = { error: String(err) };
+    }
+    return Response.json({ period, ...outcome, tagging });
   } catch (err) {
     console.error("analysis failed:", err);
     return Response.json({ error: String(err) }, { status: 500 });

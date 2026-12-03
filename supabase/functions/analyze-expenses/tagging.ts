@@ -1,0 +1,129 @@
+// Pure logic behind applying approved behavior tags to expenses: the prompt,
+// the JSON schema the model answers with, and the validation of its answer.
+// Like analysis.ts, nothing here touches the network or the environment.
+
+export interface TaggableTag {
+  slug: string;
+  name: string;
+  description: string | null;
+  trigger_pattern: string | null;
+  example_items: unknown;
+}
+
+export interface TaggableExpense {
+  id: string;
+  transaction_time: string;
+  merchant: string | null;
+  amount: number;
+  category: string | null;
+  notes: string | null;
+  items: string[];
+}
+
+export interface TagMatch {
+  expense_id: string;
+  behavior_tag_id: string;
+  confidence: number;
+  reasoning: string;
+  source: "ai";
+}
+
+/** Below this the model is guessing; a wrong tag is worse than a missing one. */
+export const MIN_TAG_CONFIDENCE = 0.6;
+
+export const TAGGING_SCHEMA = {
+  type: "object",
+  properties: {
+    matches: {
+      type: "array",
+      items: {
+        type: "object",
+        properties: {
+          expense_id: { type: "string" },
+          tag_slug: { type: "string" },
+          confidence: { type: "number" },
+          reasoning: { type: "string" },
+        },
+        required: ["expense_id", "tag_slug", "confidence", "reasoning"],
+        additionalProperties: false,
+      },
+    },
+  },
+  required: ["matches"],
+  additionalProperties: false,
+} as const;
+
+export function chunk<T>(items: T[], size: number): T[][] {
+  const out: T[][] = [];
+  for (let i = 0; i < items.length; i += size) out.push(items.slice(i, i + size));
+  return out;
+}
+
+export function buildTaggingPrompt(
+  tags: TaggableTag[],
+  expenses: TaggableExpense[],
+): string {
+  const tagList = tags.map((t) => ({
+    slug: t.slug,
+    name: t.name,
+    description: t.description,
+    trigger_pattern: t.trigger_pattern,
+    example_items: t.example_items,
+  }));
+
+  return [
+    "Você é a Monēta. Abaixo estão tags comportamentais já aprovadas pelo usuário e uma lista de despesas.",
+    "Para cada despesa que claramente se encaixa no trigger_pattern de uma tag, devolva um match. Uma despesa pode ter várias tags ou nenhuma.",
+    "Regras: use apenas os slugs e os ids fornecidos; não invente tags; em `reasoning`, cite em uma frase o que na despesa (merchant, itens, valor, horário) justifica a tag; `confidence` vai de 0 a 1 — na dúvida, não devolva o match.",
+    `Tags:\n${JSON.stringify(tagList, null, 2)}`,
+    `Despesas:\n${JSON.stringify(expenses, null, 2)}`,
+  ].join("\n\n");
+}
+
+/**
+ * Validates the model's answer against what was actually sent. A hallucinated
+ * expense id or tag slug is dropped rather than failing the batch — the rest
+ * of the answer is still good — and a pair the model repeats keeps its
+ * highest-confidence entry.
+ */
+export function parseTaggingResult(
+  raw: string,
+  tagIdBySlug: Map<string, string>,
+  expenseIds: Set<string>,
+  minConfidence = MIN_TAG_CONFIDENCE,
+): TagMatch[] {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new Error("tagging model returned invalid JSON");
+  }
+
+  const matches = (parsed as { matches?: unknown })?.matches;
+  if (!Array.isArray(matches)) throw new Error("tagging answer has no matches array");
+
+  const best = new Map<string, TagMatch>();
+  for (const m of matches) {
+    if (typeof m !== "object" || m === null) continue;
+    const { expense_id, tag_slug, confidence, reasoning } = m as Record<string, unknown>;
+    if (typeof expense_id !== "string" || !expenseIds.has(expense_id)) continue;
+    if (typeof tag_slug !== "string") continue;
+    const tagId = tagIdBySlug.get(tag_slug);
+    if (!tagId) continue;
+    if (typeof confidence !== "number" || !Number.isFinite(confidence)) continue;
+    const clamped = Math.min(1, Math.max(0, confidence));
+    if (clamped < minConfidence) continue;
+
+    const key = `${expense_id}:${tagId}`;
+    const existing = best.get(key);
+    if (existing && existing.confidence >= clamped) continue;
+    best.set(key, {
+      expense_id,
+      behavior_tag_id: tagId,
+      confidence: clamped,
+      reasoning: typeof reasoning === "string" ? reasoning : "",
+      source: "ai",
+    });
+  }
+  return [...best.values()];
+}

@@ -4,12 +4,22 @@ Edge Function agendada que transforma um período de gastos em um relatório arm
 
 O modelo **nunca** consulta o banco: a RPC `get_analysis_context` pré-agrega o período (totais por categoria contra a média das 4 semanas anteriores, top merchants, split por forma de pagamento, saúde da fila) e tudo vai numa **única** requisição — sem loop de tool calling, sem superfície de SQL para validar. Desenho completo em [`docs/automacoes-futuras.md`](../../../docs/automacoes-futuras.md).
 
-## Os dois modos
+## Os modos
 
 | Modo | Body | Quando roda | O que faz |
 |---|---|---|---|
-| `weekly` | `{"mode":"weekly"}` | Segundas, 12:00 UTC | Analisa a semana ISO que acabou de fechar |
+| `weekly` | `{"mode":"weekly"}` | Segundas, 12:00 UTC | Analisa a semana ISO que acabou de fechar e, depois de guardar o relatório, aplica as tags (ver abaixo) |
 | `followups` | `{"mode":"followups"}` | De hora em hora | Roda cada linha vencida de `scheduled_analyses`, com o prompt que um relatório anterior escreveu |
+| `tagging` | `{"mode":"tagging"}` | Manual (backfill) | Aplica as `behavior_tags` aprovadas às despesas dos últimos 28 dias; aceita `period_start`/`period_end` |
+
+## Aplicação de tags às despesas
+
+Depois que uma `behavior_tag` é aprovada (`/taxonomia` ou aba Taxonomia do app), o worker pede ao modelo que marque as despesas da janela que casam com o `trigger_pattern` e grava em `expense_behavior_tags` com `source='ai'`, `confidence` e `reasoning`. As despesas vão em lotes (`ANALYSIS_TAGGING_BATCH`, padrão 40) junto com todas as tags aprovadas.
+
+- O que o modelo devolve é validado contra o que foi enviado: id de despesa ou slug inventado é descartado, e matches abaixo de 0,6 de confiança também (tag errada é pior que tag ausente).
+- Reexecutar uma janela é inofensivo: um par (despesa, tag) que já existe não é sobrescrito. O contrário também vale: apagar à mão uma tag errada deixa o próximo run propô-la de novo.
+- Falha na etapa de tags **não** derruba o relatório semanal: ele já foi gravado e notificado, e o erro aparece em `tagging.error` na resposta e nos logs.
+- A janela do `weekly` são os `ANALYSIS_TAGGING_WINDOW_DAYS` (padrão 28) até o fim do período. Para marcar o histórico de uma tag recém-aprovada, rode `{"mode":"tagging","period_start":"…","period_end":"…"}`.
 
 Para reprocessar um período específico, passe as datas: `{"mode":"weekly","period_start":"2026-09-21","period_end":"2026-09-27"}`. O período semanal é único em `reports`, então **reprocessar sobrescreve** em vez de duplicar — um tick de cron repetido é inofensivo.
 
@@ -45,6 +55,8 @@ supabase secrets set ANALYSIS_PROVIDER=kimi KIMI_API_KEY=<chave do Moonshot>
 | `ANALYSIS_MODEL` | `gemini-3.6-flash` / `kimi-k2.6` | Sobrescreve o modelo do provedor |
 | `ANALYSIS_MAX_FOLLOWUPS` | `3` | Teto de follow-ups por relatório e por rodada de poll |
 | `ANALYSIS_MAX_RETRIES` | `3` | Tentativas quando o provedor devolve 429/5xx (backoff 2s, 6s) |
+| `ANALYSIS_TAGGING_BATCH` | `40` | Despesas por requisição na aplicação de tags |
+| `ANALYSIS_TAGGING_WINDOW_DAYS` | `28` | Janela de despesas que cada run de tagging cobre |
 | `GEMINI_API_KEY` / `KIMI_API_KEY` | — | Conforme o provedor |
 | `TELEGRAM_BOT_TOKEN`, `TELEGRAM_ALLOWED_CHAT_IDS` | — | Já definidos pelo `telegram-ingest` |
 

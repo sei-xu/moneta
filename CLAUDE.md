@@ -35,7 +35,7 @@ The backend half of this repo has no `package.json`, no build step and no linter
   - `reports` — reports produced by the scheduled analysis (headline + structured sections)
   - `scheduled_analyses` — follow-up analyses a report scheduled for itself
   - `behavior_tags` — candidate/approved/rejected behavioral tags proposed by the weekly analysis
-  - `expense_behavior_tags` — which behavior tags apply to which expenses (table exists; nothing writes to it yet)
+  - `expense_behavior_tags` — which behavior tags apply to which expenses; written by `analyze-expenses` for approved tags (`source='ai'`, confidence + reasoning)
 
 - **Audit & Learning**:
   - `audit_log` — immutable log of all data changes (insert/update/delete/reclassify)

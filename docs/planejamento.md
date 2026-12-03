@@ -87,7 +87,9 @@ fallback pós-parse hoje).
 - ✅ `forward_looking` com `revisit_in_days` vira `scheduled_analyses`
 - ✅ Provedor configurável: Gemini (default, free tier) ou Kimi (opt-in, pago)
 - ✅ Comandos `/relatorio` e `/analisar` no bot
-- ⏳ Falta: promover `taxonomy_notes` a `behavior_tags`/`categories` candidatas
+- ✅ `taxonomy_notes` promovidas a `behavior_tags`/`categories` candidatas, revisadas via `/taxonomia` ou aba Taxonomia do app
+- ✅ Modo `tagging` e etapa final do `weekly`: aplica `behavior_tags` aprovadas às despesas em `expense_behavior_tags` (`source='ai'`)
+- ⏳ Falta: aplicar/corrigir tags à mão (app/Telegram) e lembrar tags removidas de propósito
 
 ## Arquitetura Decidida: Edge Functions (não FastAPI)
 
@@ -150,7 +152,7 @@ implementada. Frontend pendente.
 - [x] Worker de análise agendado, com relatórios estruturados em `reports`
 - [x] Decisão de notificação pelo próprio modelo (`silent`/`report_ready`/`observation`)
 - [x] Follow-ups automáticos via `scheduled_analyses`
-- [ ] Tags de contexto (Lazer vs Trabalho no mesmo mercado) — depende de `behavior_tags`
+- [x] Tags de contexto aplicadas às despesas pela análise (`expense_behavior_tags`); falta expô-las nos relatórios e no app (Lazer vs Trabalho no mesmo mercado)
 - [ ] Alertas de orçamento — depende da tabela `settings`
 - [ ] Rodar por algumas semanas e avaliar a qualidade dos relatórios
 
