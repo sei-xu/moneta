@@ -190,8 +190,9 @@ reviewed_at (timestamptz) - set by review_taxonomy_candidate()
 ```
 
 ### `expense_behavior_tags`
-Which behavior tags apply to which expenses, and how confidently. Created alongside
-`behavior_tags`, but nothing writes to it yet — see `docs/backlog.md`.
+Which behavior tags apply to which expenses, and how confidently. Written by `analyze-expenses`
+(`source = 'ai'`, only for tags with `status = 'approved'`; see its README). Rows are inserted with
+`ignoreDuplicates`, so an existing pair is never overwritten.
 
 ```sql
 expense_id (uuid) FK → expenses, on delete cascade

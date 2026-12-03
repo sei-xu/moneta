@@ -6,16 +6,6 @@ Itens são identificados pelo título, com data de início; ao resolver, ganham 
 
 ## Em aberto
 
-### `expense_behavior_tags` existe mas nada a preenche
-Início: 2026-10-02.
-
-A migração `20260930000007_create_behavior_tags.sql` criou `expense_behavior_tags` (associação
-N:N entre `expenses` e `behavior_tags`, com `confidence`/`reasoning`/`source`) junto com
-`behavior_tags`, porque uma tabela de tags sem associação não serve para nada depois — mas nenhum
-código escreve nela ainda. Aplicar um `behavior_tag` aprovado a despesas específicas (automaticamente
-pela IA ou manualmente) é trabalho futuro, fora do escopo da promoção de candidatos entregue junto
-com esta tabela.
-
 ### 503 isolado de "worker secret unavailable" em `net._http_response`
 Início: 2026-10-13.
 
@@ -40,3 +30,12 @@ respondia "nada a revisar" para o mesmo usuário. A RPC `get_pending_review_queu
 por remetente), usada pelos dois lados; o lembrete agora manda uma mensagem por remetente com a
 contagem daquele remetente, e `/revisar` passa a alcançar também as linhas `error` (antes inatingíveis
 por qualquer um dos dois caminhos), com um card reduzido e um botão de "tentar de novo".
+
+### `expense_behavior_tags` é preenchida pela análise
+Início: 2026-10-02. Fim: 2026-12-03.
+
+A tabela existia desde a migração `20260930000007`, mas nada escrevia nela. Agora o `analyze-expenses`
+aplica as `behavior_tags` aprovadas às despesas (`source='ai'`, com `confidence` e `reasoning`), no fim
+do modo `weekly` e sob demanda no modo `tagging` (backfill). Fica em aberto, deliberadamente: aplicar ou
+corrigir tags à mão (app/Telegram) e uma forma de lembrar que uma tag foi removida de propósito — hoje
+apagar uma linha errada permite que o próximo run a proponha de novo.
