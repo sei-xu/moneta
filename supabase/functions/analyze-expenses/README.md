@@ -21,6 +21,12 @@ Depois que uma `behavior_tag` é aprovada (`/taxonomia` ou aba Taxonomia do app)
 - Falha na etapa de tags **não** derruba o relatório semanal: ele já foi gravado e notificado, e o erro aparece em `tagging.error` na resposta e nos logs.
 - A janela do `weekly` são os `ANALYSIS_TAGGING_WINDOW_DAYS` (padrão 28) até o fim do período. Para marcar o histórico de uma tag recém-aprovada, rode `{"mode":"tagging","period_start":"…","period_end":"…"}`.
 
+- **Paginação:** as despesas da janela são lidas em páginas de 500 (ordenadas por `transaction_time`, `id`), porque o PostgREST corta qualquer consulta em 1000 linhas. Janelas maiores que isso são cobertas por inteiro.
+- **Lotes com falha:** um lote que falha (erro de rede/5xx esgotando os retries, JSON inválido do modelo, erro no upsert) é contado e pulado; os demais seguem. A resposta traz `failed_batches` e `first_error` (mensagem do primeiro erro). Os lotes com falha não são retentados sozinhos: reexecute a janela, o que é inofensivo.
+- **`matched`:** conta os matches enviados ao upsert, não as linhas realmente inseridas. Pares que já existiam são ignorados (`ignoreDuplicates`), então numa reexecução `matched` pode ser maior que o número de linhas novas.
+- **Datas do modo `tagging`:** `period_start`/`period_end` precisam ser `YYYY-MM-DD` e datas reais, com `period_start <= period_end`; senão a resposta é `400` com a mensagem do problema. Se só um dos limites vem, o outro é derivado (fim = hoje; início = fim menos a janela).
+- **Privacidade:** o prompt de tagging envia ao provedor do modelo (Gemini free tier por padrão) o merchant, o valor, o horário, o texto livre `notes` e a descrição dos itens de cada despesa da janela. No free tier do Gemini, o Google pode usar esses dados para melhorar seus produtos; não use o modo com `ANALYSIS_PROVIDER` gratuito se isso for um problema.
+
 Para reprocessar um período específico, passe as datas: `{"mode":"weekly","period_start":"2026-09-21","period_end":"2026-09-27"}`. O período semanal é único em `reports`, então **reprocessar sobrescreve** em vez de duplicar — um tick de cron repetido é inofensivo.
 
 ## Falhas do provedor

@@ -2,10 +2,19 @@
 
 import {
   assertEquals,
+  assertRejects,
   assertStringIncludes,
   assertThrows,
 } from "https://deno.land/std@0.224.0/assert/mod.ts";
-import { buildTaggingPrompt, chunk, parseTaggingResult } from "./tagging.ts";
+import {
+  buildTaggingPrompt,
+  chunk,
+  fetchAllPages,
+  parseTaggingResult,
+  resolveTaggingWindow,
+  runBatches,
+  TaggingWindowError,
+} from "./tagging.ts";
 
 const tags = new Map([["delivery-noturno", "tag-1"], ["presente", "tag-2"]]);
 const ids = new Set(["e1", "e2"]);
@@ -85,4 +94,88 @@ Deno.test("buildTaggingPrompt carries both the tags and the expenses", () => {
   );
   assertStringIncludes(prompt, "compra para terceiros");
   assertStringIncludes(prompt, "iFood");
+});
+
+Deno.test("resolveTaggingWindow defaults to the trailing window ending today", () => {
+  const w = resolveTaggingWindow(undefined, undefined, new Date("2026-12-04T10:00:00Z"), 28);
+  assertEquals(w, { start: "2026-11-06", end: "2026-12-04" });
+});
+
+Deno.test("resolveTaggingWindow accepts explicit valid dates, including start == end", () => {
+  assertEquals(resolveTaggingWindow("2026-01-01", "2026-01-31", new Date(), 28), {
+    start: "2026-01-01",
+    end: "2026-01-31",
+  });
+  assertEquals(resolveTaggingWindow("2026-02-28", "2026-02-28", new Date(), 28).start, "2026-02-28");
+});
+
+Deno.test("resolveTaggingWindow rejects malformed, impossible and inverted dates", () => {
+  const now = new Date("2026-12-04T10:00:00Z");
+  const cases: [unknown, unknown][] = [
+    ["2026-1-1", "2026-01-31"],
+    ["2026-01-01T00:00:00Z", "2026-01-31"],
+    ["2026-02-30", "2026-03-01"],
+    ["2026-01-01", "garbage"],
+    ["2026-02-01", "2026-01-01"],
+    ["2026-01-01", 20260131],
+  ];
+  for (const [s, e] of cases) {
+    assertThrows(() => resolveTaggingWindow(s, e, now, 28), TaggingWindowError);
+  }
+});
+
+Deno.test("resolveTaggingWindow rejects a lone start after the defaulted end", () => {
+  assertThrows(
+    () => resolveTaggingWindow("2027-01-01", undefined, new Date("2026-12-04T00:00:00Z"), 28),
+    TaggingWindowError,
+    "must not be after",
+  );
+});
+
+Deno.test("fetchAllPages walks past the 1000-row server cap until a short page", async () => {
+  const rows = Array.from({ length: 1234 }, (_, i) => i);
+  const calls: [number, number][] = [];
+  const out = await fetchAllPages<number>(async (from, to) => {
+    calls.push([from, to]);
+    return { data: rows.slice(from, to + 1), error: null };
+  }, 500);
+  assertEquals(out.length, 1234);
+  assertEquals(calls, [[0, 499], [500, 999], [1000, 1499]]);
+});
+
+Deno.test("fetchAllPages makes one extra call when the total is an exact multiple", async () => {
+  const rows = Array.from({ length: 1000 }, (_, i) => i);
+  let calls = 0;
+  const out = await fetchAllPages<number>(async (from, to) => {
+    calls++;
+    return { data: rows.slice(from, to + 1), error: null };
+  }, 500);
+  assertEquals(out.length, 1000);
+  assertEquals(calls, 3);
+});
+
+Deno.test("fetchAllPages throws on a page error", async () => {
+  await assertRejects(
+    () => fetchAllPages<number>(async () => ({ data: null, error: { message: "boom" } }), 500),
+    Error,
+    "boom",
+  );
+});
+
+Deno.test("runBatches keeps going after a failed batch and reports the first error", async () => {
+  const seen: number[] = [];
+  const out = await runBatches([1, 2, 3, 4], async (n) => {
+    seen.push(n);
+    if (n === 2 || n === 4) throw new Error(`bad ${n}`);
+    return n * 10;
+  });
+  assertEquals(seen, [1, 2, 3, 4]);
+  assertEquals(out.results, [10, 30]);
+  assertEquals(out.failed, 2);
+  assertEquals(out.firstError, "bad 2");
+});
+
+Deno.test("runBatches reports no error when every batch succeeds", async () => {
+  const out = await runBatches([1], async (n) => n);
+  assertEquals(out, { results: [1], failed: 0, firstError: null });
 });
