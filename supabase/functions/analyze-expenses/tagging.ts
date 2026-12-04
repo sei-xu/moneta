@@ -143,16 +143,42 @@ function parseIsoDate(value: unknown, field: string): string {
   return value;
 }
 
+export const DEFAULT_TAGGING_MAX_WINDOW_DAYS = 90;
+
+/**
+ * Reads a positive-integer setting. A missing value uses the fallback
+ * silently; a present but invalid one (NaN, zero, negative, fractional) uses
+ * the fallback and warns, so a typo in an env var cannot turn into a 500 or
+ * an unbounded loop.
+ */
+export function parsePositiveInt(
+  raw: string | undefined,
+  fallback: number,
+  name: string,
+  warn: (message: string) => void = console.warn,
+): number {
+  if (raw === undefined) return fallback;
+  const n = Number(raw);
+  if (raw.trim() === "" || !Number.isInteger(n) || n < 1) {
+    warn(`${name}=${JSON.stringify(raw)} is not a positive integer; using ${fallback}`);
+    return fallback;
+  }
+  return n;
+}
+
 /**
  * Resolves the tagging window from the request body. Missing bounds default
  * to today and `windowDays` before the end; anything supplied must be a real
- * YYYY-MM-DD date with start <= end, otherwise it throws TaggingWindowError.
+ * YYYY-MM-DD date with start <= end and at most `maxWindowDays` between them,
+ * otherwise it throws TaggingWindowError. The cap exists because batches run
+ * in series inside one Edge Function invocation, which has a wall-clock limit.
  */
 export function resolveTaggingWindow(
   periodStart: unknown,
   periodEnd: unknown,
   now: Date,
   windowDays: number,
+  maxWindowDays = DEFAULT_TAGGING_MAX_WINDOW_DAYS,
 ): { start: string; end: string } {
   const end = periodEnd === undefined
     ? now.toISOString().slice(0, 10)
@@ -163,7 +189,25 @@ export function resolveTaggingWindow(
   if (start > end) {
     throw new TaggingWindowError(`period_start (${start}) must not be after period_end (${end})`);
   }
+  const days = (Date.parse(`${end}T00:00:00Z`) - Date.parse(`${start}T00:00:00Z`)) / 86_400_000;
+  if (days > maxWindowDays) {
+    throw new TaggingWindowError(
+      `window ${start}..${end} spans ${days} days but at most ${maxWindowDays} are allowed per call; ` +
+        `slice the window into consecutive ranges and call once per range`,
+    );
+  }
   return { start, end };
+}
+
+/**
+ * HTTP status for a direct `tagging` call: 502 when batches were attempted
+ * and every one failed (nothing was tagged and the cause is upstream), 200
+ * otherwise — including partial success, which the body reports.
+ */
+export function taggingHttpStatus(
+  s: { batches: number; succeeded_batches: number; failed_batches: number },
+): 200 | 502 {
+  return s.batches > 0 && s.failed_batches > 0 && s.succeeded_batches === 0 ? 502 : 200;
 }
 
 /**
@@ -188,22 +232,37 @@ export async function fetchAllPages<T>(
   }
 }
 
-/** Runs every batch, isolating failures so one bad batch does not stop the rest. */
+/**
+ * Runs every batch, isolating failures so one bad batch does not stop the
+ * rest. After `maxConsecutiveFailures` failures in a row the loop aborts:
+ * that pattern means a systemic fault (429, bad key) and each further batch
+ * would only burn retries with backoff. `skipped` counts the batches left
+ * unprocessed by an abort.
+ */
 export async function runBatches<B, R>(
   batches: B[],
   run: (batch: B) => Promise<R>,
-): Promise<{ results: R[]; failed: number; firstError: string | null }> {
+  maxConsecutiveFailures = Infinity,
+): Promise<
+  { results: R[]; failed: number; firstError: string | null; aborted: boolean; skipped: number }
+> {
   const results: R[] = [];
   let failed = 0;
+  let consecutive = 0;
   let firstError: string | null = null;
-  for (const batch of batches) {
+  for (let i = 0; i < batches.length; i++) {
     try {
-      results.push(await run(batch));
+      results.push(await run(batches[i]));
+      consecutive = 0;
     } catch (err) {
       failed++;
+      consecutive++;
       firstError ??= err instanceof Error ? err.message : String(err);
       console.error("tagging batch failed:", err);
+      if (consecutive >= maxConsecutiveFailures && i < batches.length - 1) {
+        return { results, failed, firstError, aborted: true, skipped: batches.length - 1 - i };
+      }
     }
   }
-  return { results, failed, firstError };
+  return { results, failed, firstError, aborted: false, skipped: 0 };
 }

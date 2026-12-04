@@ -35,8 +35,10 @@ import {
 } from "./analysis.ts";
 import {
   buildTaggingPrompt,
+  DEFAULT_TAGGING_MAX_WINDOW_DAYS,
   chunk,
   fetchAllPages,
+  parsePositiveInt,
   parseTaggingResult,
   resolveTaggingWindow,
   runBatches,
@@ -44,6 +46,7 @@ import {
   type TaggableTag,
   TAGGING_SCHEMA,
   TaggingWindowError,
+  taggingHttpStatus,
 } from "./tagging.ts";
 
 /** Below PostgREST's 1000-row cap, so every page comes back full. */
@@ -53,8 +56,22 @@ const BOT_TOKEN = Deno.env.get("TELEGRAM_BOT_TOKEN")!;
 const CHAT_ID = Deno.env.get("TELEGRAM_ALLOWED_CHAT_IDS")!.split(",")[0].trim();
 const MAX_FOLLOWUPS = Number(Deno.env.get("ANALYSIS_MAX_FOLLOWUPS") ?? "3");
 const MAX_RETRIES = Number(Deno.env.get("ANALYSIS_MAX_RETRIES") ?? "3");
-const TAGGING_BATCH_SIZE = Number(Deno.env.get("ANALYSIS_TAGGING_BATCH") ?? "40");
-const TAGGING_WINDOW_DAYS = Number(Deno.env.get("ANALYSIS_TAGGING_WINDOW_DAYS") ?? "28");
+const TAGGING_BATCH_SIZE = parsePositiveInt(Deno.env.get("ANALYSIS_TAGGING_BATCH"), 40, "ANALYSIS_TAGGING_BATCH");
+const TAGGING_WINDOW_DAYS = parsePositiveInt(
+  Deno.env.get("ANALYSIS_TAGGING_WINDOW_DAYS"),
+  28,
+  "ANALYSIS_TAGGING_WINDOW_DAYS",
+);
+const TAGGING_MAX_WINDOW_DAYS = parsePositiveInt(
+  Deno.env.get("ANALYSIS_TAGGING_MAX_WINDOW_DAYS"),
+  DEFAULT_TAGGING_MAX_WINDOW_DAYS,
+  "ANALYSIS_TAGGING_MAX_WINDOW_DAYS",
+);
+const TAGGING_MAX_CONSECUTIVE_FAILURES = parsePositiveInt(
+  Deno.env.get("ANALYSIS_TAGGING_MAX_CONSECUTIVE_FAILURES"),
+  3,
+  "ANALYSIS_TAGGING_MAX_CONSECUTIVE_FAILURES",
+);
 
 const supabase = createClient(
   Deno.env.get("SUPABASE_URL")!,
@@ -358,7 +375,13 @@ interface TaggingSummary {
   expenses: number;
   /** Matches sent to the upsert; already-existing pairs are ignored, so rows actually written can be fewer. */
   matched: number;
+  batches: number;
+  succeeded_batches: number;
   failed_batches: number;
+  /** True when the loop stopped early after repeated consecutive failures. */
+  aborted: boolean;
+  /** Batches left unprocessed by an abort. */
+  skipped_batches: number;
   first_error: string | null;
 }
 
@@ -382,7 +405,17 @@ async function tagExpenses(
 
   const tags = (tagRows ?? []) as (TaggableTag & { id: string })[];
   if (tags.length === 0) {
-    return { tags: 0, expenses: 0, matched: 0, failed_batches: 0, first_error: null };
+    return {
+      tags: 0,
+      expenses: 0,
+      matched: 0,
+      batches: 0,
+      succeeded_batches: 0,
+      failed_batches: 0,
+      aborted: false,
+      skipped_batches: 0,
+      first_error: null,
+    };
   }
   const tagIdBySlug = new Map(tags.map((t) => [t.slug, t.id]));
 
@@ -416,7 +449,8 @@ async function tagExpenses(
 
   // A failing batch (model/network error, invalid JSON, upsert error) is
   // counted and skipped so it cannot starve the batches after it.
-  const outcome = await runBatches(chunk(expenses, TAGGING_BATCH_SIZE), async (batch) => {
+  const batches = chunk(expenses, TAGGING_BATCH_SIZE);
+  const outcome = await runBatches(batches, async (batch) => {
     const matches = await callModel(
       provider,
       buildTaggingPrompt(tags, batch),
@@ -431,13 +465,17 @@ async function tagExpenses(
       .upsert(matches, { onConflict: "expense_id,behavior_tag_id", ignoreDuplicates: true });
     if (error) throw new Error(`expense_behavior_tags upsert failed: ${error.message}`);
     return matches.length;
-  });
+  }, TAGGING_MAX_CONSECUTIVE_FAILURES);
 
   return {
     tags: tags.length,
     expenses: expenses.length,
     matched: outcome.results.reduce((sum, n) => sum + n, 0),
+    batches: batches.length,
+    succeeded_batches: outcome.results.length,
     failed_batches: outcome.failed,
+    aborted: outcome.aborted,
+    skipped_batches: outcome.skipped,
     first_error: outcome.firstError,
   };
 }
@@ -539,6 +577,7 @@ Deno.serve(async (req) => {
           body.period_end,
           now,
           TAGGING_WINDOW_DAYS,
+          TAGGING_MAX_WINDOW_DAYS,
         ));
       } catch (err) {
         if (err instanceof TaggingWindowError) {
@@ -546,7 +585,8 @@ Deno.serve(async (req) => {
         }
         throw err;
       }
-      return Response.json({ window: { start, end }, ...(await tagExpenses(start, end, provider)) });
+      const summary = await tagExpenses(start, end, provider);
+      return Response.json({ window: { start, end }, ...summary }, { status: taggingHttpStatus(summary) });
     }
 
     const period: Period = body.period_start && body.period_end

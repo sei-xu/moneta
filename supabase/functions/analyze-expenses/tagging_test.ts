@@ -12,8 +12,10 @@ import {
   fetchAllPages,
   parseTaggingResult,
   resolveTaggingWindow,
+  parsePositiveInt,
   runBatches,
   TaggingWindowError,
+  taggingHttpStatus,
 } from "./tagging.ts";
 
 const tags = new Map([["delivery-noturno", "tag-1"], ["presente", "tag-2"]]);
@@ -132,6 +134,50 @@ Deno.test("resolveTaggingWindow rejects a lone start after the defaulted end", (
   );
 });
 
+Deno.test("resolveTaggingWindow accepts a window of exactly the maximum and rejects one day more", () => {
+  const now = new Date("2026-12-04T00:00:00Z");
+  assertEquals(resolveTaggingWindow("2026-09-05", "2026-12-04", now, 28, 90), {
+    start: "2026-09-05",
+    end: "2026-12-04",
+  });
+  assertThrows(
+    () => resolveTaggingWindow("2026-09-04", "2026-12-04", now, 28, 90),
+    TaggingWindowError,
+    "slice the window",
+  );
+});
+
+Deno.test("resolveTaggingWindow accepts a one-day window and rejects an over-long defaulted one", () => {
+  const now = new Date("2026-12-04T00:00:00Z");
+  assertEquals(resolveTaggingWindow("2026-12-04", "2026-12-04", now, 28, 1).start, "2026-12-04");
+  assertThrows(() => resolveTaggingWindow(undefined, undefined, now, 28, 7), TaggingWindowError);
+  assertThrows(
+    () => resolveTaggingWindow("2020-01-01", undefined, now, 28),
+    TaggingWindowError,
+    "at most 90",
+  );
+});
+
+Deno.test("parsePositiveInt uses a valid integer and falls back with a warning otherwise", () => {
+  const warns: string[] = [];
+  const warn = (m: string) => warns.push(m);
+  assertEquals(parsePositiveInt("45", 28, "X", warn), 45);
+  assertEquals(parsePositiveInt(undefined, 28, "X", warn), 28);
+  assertEquals(warns.length, 0);
+  for (const bad of ["abc", "", "0", "-3", "2.5", "NaN", "Infinity"]) {
+    assertEquals(parsePositiveInt(bad, 28, "X", warn), 28);
+  }
+  assertEquals(warns.length, 7);
+  assertStringIncludes(warns[0], "X");
+});
+
+Deno.test("taggingHttpStatus is 502 only when batches failed and none succeeded", () => {
+  assertEquals(taggingHttpStatus({ batches: 3, succeeded_batches: 0, failed_batches: 3 }), 502);
+  assertEquals(taggingHttpStatus({ batches: 3, succeeded_batches: 1, failed_batches: 2 }), 200);
+  assertEquals(taggingHttpStatus({ batches: 3, succeeded_batches: 3, failed_batches: 0 }), 200);
+  assertEquals(taggingHttpStatus({ batches: 0, succeeded_batches: 0, failed_batches: 0 }), 200);
+});
+
 Deno.test("fetchAllPages walks past the 1000-row server cap until a short page", async () => {
   const rows = Array.from({ length: 1234 }, (_, i) => i);
   const calls: [number, number][] = [];
@@ -177,5 +223,47 @@ Deno.test("runBatches keeps going after a failed batch and reports the first err
 
 Deno.test("runBatches reports no error when every batch succeeds", async () => {
   const out = await runBatches([1], async (n) => n);
-  assertEquals(out, { results: [1], failed: 0, firstError: null });
+  assertEquals(out, { results: [1], failed: 0, firstError: null, aborted: false, skipped: 0 });
+});
+
+Deno.test("runBatches with every batch failing reports all failures and no results", async () => {
+  const out = await runBatches([1, 2, 3], async (n) => {
+    throw new Error(`bad ${n}`);
+  });
+  assertEquals(out.results, []);
+  assertEquals(out.failed, 3);
+  assertEquals(out.firstError, "bad 1");
+  assertEquals(out.aborted, false);
+});
+
+Deno.test("runBatches aborts after N consecutive failures and counts the skipped batches", async () => {
+  const seen: number[] = [];
+  const out = await runBatches([1, 2, 3, 4, 5, 6], async (n) => {
+    seen.push(n);
+    throw new Error(`bad ${n}`);
+  }, 3);
+  assertEquals(seen, [1, 2, 3]);
+  assertEquals(out.failed, 3);
+  assertEquals(out.aborted, true);
+  assertEquals(out.skipped, 3);
+});
+
+Deno.test("runBatches resets the consecutive-failure count on a success", async () => {
+  const out = await runBatches([1, 2, 3, 4, 5], async (n) => {
+    if (n % 2 === 0) return n;
+    throw new Error(`bad ${n}`);
+  }, 2);
+  assertEquals(out.results, [2, 4]);
+  assertEquals(out.failed, 3);
+  assertEquals(out.aborted, false);
+  assertEquals(out.skipped, 0);
+});
+
+Deno.test("runBatches does not flag an abort when the last batch is the one that trips the limit", async () => {
+  const out = await runBatches([1, 2], async () => {
+    throw new Error("x");
+  }, 2);
+  assertEquals(out.failed, 2);
+  assertEquals(out.aborted, false);
+  assertEquals(out.skipped, 0);
 });

@@ -20,7 +20,7 @@ isolate reciclando no momento exato do tick?) é trabalho futuro, fora do escopo
 ### Lotes de tagging com falha não são retentados sozinhos
 Início: 2026-12-04.
 
-Depois da correção da revisão do #9, um lote que falha é contado (`failed_batches`) e pulado, mas nada
+Depois da correção da revisão do #9, um lote que falha é contado (`failed_batches`) e pulado (e, desde a revisão do #12, o laço aborta após 3 falhas seguidas e o modo `tagging` responde 502 se todos falharam), mas nada
 o reprocessa: quem vê `failed_batches > 0` precisa reexecutar a janela (inofensivo, pares existentes são
 ignorados). Também em aberto: o prompt de tagging manda `notes` e itens das despesas ao provedor do modelo
 (Gemini free tier por padrão) — documentado no README da função, sem opção de omitir esses campos.
