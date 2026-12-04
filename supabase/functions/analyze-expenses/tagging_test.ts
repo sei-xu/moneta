@@ -10,13 +10,14 @@ import {
   buildTaggingPrompt,
   chunk,
   fetchAllPages,
+  MAX_ITEMS_PER_EXPENSE,
   parseTaggingResult,
   resolveTaggingWindow,
-  MAX_ITEMS_PER_EXPENSE,
   runBatches,
   TaggingWindowError,
   toNumeric,
   toTaggableExpense,
+  toTaggableExpenses,
 } from "./tagging.ts";
 
 const tags = new Map([["delivery-noturno", "tag-1"], ["presente", "tag-2"]]);
@@ -195,6 +196,19 @@ Deno.test("toNumeric accepts numbers and numeric strings, and maps everything el
   assertEquals(toNumeric(NaN), null);
 });
 
+Deno.test("toNumeric handles negatives, non-finite values, padded strings and exponents", () => {
+  assertEquals(toNumeric(-5), -5);
+  assertEquals(toNumeric("-12.5"), -12.5);
+  assertEquals(toNumeric(Infinity), null);
+  assertEquals(toNumeric(-Infinity), null);
+  assertEquals(toNumeric("Infinity"), null);
+  assertEquals(toNumeric("NaN"), null);
+  assertEquals(toNumeric("  7.5  "), 7.5);
+  assertEquals(toNumeric("   "), null);
+  assertEquals(toNumeric("1e3"), 1000);
+  assertEquals(toNumeric("2.5E-1"), 0.25);
+});
+
 const baseRow = {
   id: "e1",
   transaction_time: "2026-11-02T12:00:00Z",
@@ -212,7 +226,7 @@ Deno.test("toTaggableExpense maps item quantity, unit price and total from strin
       { description: "Chocolate", quantity: 3, unit_price: 5, total: 15 },
       { description: "Sacola", quantity: null, unit_price: null, total: null },
     ],
-  });
+  })!;
   assertEquals(out.category, "Alimentação");
   assertEquals(out.items, [
     { description: "Banana", quantity: 12, unit_price: 1.5, total: 18 },
@@ -224,13 +238,53 @@ Deno.test("toTaggableExpense maps item quantity, unit price and total from strin
 });
 
 Deno.test("toTaggableExpense handles an expense with no items and a numeric-string amount", () => {
-  const a = toTaggableExpense({ ...baseRow, amount: "42.90", categories: null, expense_items: null });
+  const a = toTaggableExpense({ ...baseRow, amount: "42.90", categories: null, expense_items: null })!;
   assertEquals(a.items, []);
   assertEquals(a.items_count, 0);
   assertEquals(a.items_truncated, false);
   assertEquals(a.amount, 42.9);
   assertEquals(a.category, null);
-  assertEquals(toTaggableExpense({ ...baseRow, expense_items: [] }).items, []);
+  assertEquals(toTaggableExpense({ ...baseRow, expense_items: [] })?.items, []);
+});
+
+Deno.test("toTaggableExpense returns null when the amount is unreadable instead of faking R$ 0", () => {
+  for (const amount of [null, undefined, "", "abc", NaN, Infinity]) {
+    assertEquals(
+      toTaggableExpense({ ...baseRow, amount: amount as unknown as number, expense_items: [] }),
+      null,
+    );
+  }
+  assertEquals(toTaggableExpense({ ...baseRow, amount: 0, expense_items: [] })?.amount, 0);
+  assertEquals(toTaggableExpense({ ...baseRow, amount: "-3.5", expense_items: [] })?.amount, -3.5);
+});
+
+Deno.test("toTaggableExpenses skips unreadable amounts, counts them and warns with the id only", () => {
+  const warnings: unknown[][] = [];
+  const original = console.warn;
+  console.warn = (...args: unknown[]) => void warnings.push(args);
+  let out;
+  try {
+    out = toTaggableExpenses([
+      { ...baseRow, id: "ok", expense_items: [] },
+      {
+        ...baseRow,
+        id: "bad",
+        merchant: "SEGREDO",
+        notes: "privado",
+        amount: "xx" as unknown as number,
+        expense_items: [],
+      },
+    ]);
+  } finally {
+    console.warn = original;
+  }
+  assertEquals(out.expenses.map((e) => e.id), ["ok"]);
+  assertEquals(out.skipped, 1);
+  assertEquals(warnings.length, 1);
+  const logged = JSON.stringify(warnings[0]);
+  assertStringIncludes(logged, "bad");
+  assertEquals(logged.includes("SEGREDO"), false);
+  assertEquals(logged.includes("privado"), false);
 });
 
 Deno.test("toTaggableExpense caps items per expense and reports the real count", () => {
@@ -240,13 +294,13 @@ Deno.test("toTaggableExpense caps items per expense and reports the real count",
     unit_price: 1,
     total: 1,
   }));
-  const out = toTaggableExpense({ ...baseRow, expense_items: many });
+  const out = toTaggableExpense({ ...baseRow, expense_items: many })!;
   assertEquals(out.items.length, MAX_ITEMS_PER_EXPENSE);
   assertEquals(out.items[0].description, "item 0");
   assertEquals(out.items_count, MAX_ITEMS_PER_EXPENSE + 25);
   assertEquals(out.items_truncated, true);
 
-  const exact = toTaggableExpense({ ...baseRow, expense_items: many.slice(0, MAX_ITEMS_PER_EXPENSE) });
+  const exact = toTaggableExpense({ ...baseRow, expense_items: many.slice(0, MAX_ITEMS_PER_EXPENSE) })!;
   assertEquals(exact.items_truncated, false);
 });
 
@@ -254,13 +308,39 @@ Deno.test("buildTaggingPrompt sends item quantity and total and explains how to 
   const expense = toTaggableExpense({
     ...baseRow,
     expense_items: [{ description: "Banana prata", quantity: "12", unit_price: "1.5", total: "18" }],
-  });
+  })!;
   const prompt = buildTaggingPrompt([], [expense]);
   assertStringIncludes(prompt, "Banana prata");
-  assertStringIncludes(prompt, '"quantity": 12');
-  assertStringIncludes(prompt, '"unit_price": 1.5');
-  assertStringIncludes(prompt, '"total": 18');
+  assertStringIncludes(prompt, '"quantity":12');
+  assertStringIncludes(prompt, '"unit_price":1.5');
+  assertStringIncludes(prompt, '"total":18');
   assertStringIncludes(prompt, "items_truncated");
   assertStringIncludes(prompt, "quantidade");
   assertStringIncludes(prompt, "na dúvida, não devolva");
+});
+
+Deno.test("buildTaggingPrompt stays within budget in the worst case: 40 expenses x 50 items", () => {
+  const expenses = Array.from({ length: 40 }, (_, e) =>
+    toTaggableExpense({
+      ...baseRow,
+      id: `00000000-0000-4000-8000-${String(e).padStart(12, "0")}`,
+      notes: "nota de exemplo",
+      expense_items: Array.from({ length: MAX_ITEMS_PER_EXPENSE + 10 }, (_, i) => ({
+        description: `Item de supermercado ${i}`,
+        quantity: "12.000",
+        unit_price: "12.3456",
+        total: "148.1472",
+      })),
+    })!);
+  const tags = Array.from({ length: 10 }, (_, i) => ({
+    slug: `tag-${i}`,
+    name: `Tag ${i}`,
+    description: "d".repeat(150),
+    trigger_pattern: "t".repeat(150),
+    example_items: ["a", "b", "c"],
+  }));
+  const prompt = buildTaggingPrompt(tags, expenses);
+  // Ceiling: 220_000 chars (compact measures ~197_000). The same input with
+  // 2-space indentation measures ~307_000, so this catches that regression.
+  assertEquals(prompt.length < 220_000, true, `prompt is ${prompt.length} chars`);
 });

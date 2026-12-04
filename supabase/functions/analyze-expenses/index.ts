@@ -39,13 +39,12 @@ import {
   fetchAllPages,
   parseTaggingResult,
   resolveTaggingWindow,
-  runBatches,
   type ExpenseRow,
-  type TaggableExpense,
+  runBatches,
   type TaggableTag,
   TAGGING_SCHEMA,
   TaggingWindowError,
-  toTaggableExpense,
+  toTaggableExpenses,
 } from "./tagging.ts";
 
 /** Below PostgREST's 1000-row cap, so every page comes back full. */
@@ -348,6 +347,8 @@ async function promoteTaxonomyCandidates(
 interface TaggingSummary {
   tags: number;
   expenses: number;
+  /** Expenses left out because their amount was not numeric. */
+  skipped_expenses: number;
   /** Matches sent to the upsert; already-existing pairs are ignored, so rows actually written can be fewer. */
   matched: number;
   failed_batches: number;
@@ -374,7 +375,7 @@ async function tagExpenses(
 
   const tags = (tagRows ?? []) as (TaggableTag & { id: string })[];
   if (tags.length === 0) {
-    return { tags: 0, expenses: 0, matched: 0, failed_batches: 0, first_error: null };
+    return { tags: 0, expenses: 0, skipped_expenses: 0, matched: 0, failed_batches: 0, first_error: null };
   }
   const tagIdBySlug = new Map(tags.map((t) => [t.slug, t.id]));
 
@@ -390,13 +391,14 @@ async function tagExpenses(
         .lt("transaction_time", windowUpper)
         .order("transaction_time")
         .order("id")
+        .order("id", { referencedTable: "expense_items" })
         .range(from, to) as unknown as PromiseLike<
           { data: ExpenseRow[] | null; error: { message: string } | null }
         >,
     EXPENSE_PAGE_SIZE,
   );
 
-  const expenses: TaggableExpense[] = expenseRows.map(toTaggableExpense);
+  const { expenses, skipped } = toTaggableExpenses(expenseRows);
 
   // A failing batch (model/network error, invalid JSON, upsert error) is
   // counted and skipped so it cannot starve the batches after it.
@@ -420,6 +422,7 @@ async function tagExpenses(
   return {
     tags: tags.length,
     expenses: expenses.length,
+    skipped_expenses: skipped,
     matched: outcome.results.reduce((sum, n) => sum + n, 0),
     failed_batches: outcome.failed,
     first_error: outcome.firstError,

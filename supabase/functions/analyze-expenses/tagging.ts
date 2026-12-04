@@ -61,13 +61,19 @@ export function toNumeric(value: unknown): number | null {
   return null;
 }
 
-export function toTaggableExpense(row: ExpenseRow): TaggableExpense {
+/**
+ * Returns null when `amount` is not numeric: tagging such an expense as R$ 0
+ * would hand the model a false value, so the caller skips it instead.
+ */
+export function toTaggableExpense(row: ExpenseRow): TaggableExpense | null {
+  const amount = toNumeric(row.amount);
+  if (amount === null) return null;
   const all = row.expense_items ?? [];
   return {
     id: row.id,
     transaction_time: row.transaction_time,
     merchant: row.merchant,
-    amount: toNumeric(row.amount) ?? 0,
+    amount,
     category: row.categories?.name ?? null,
     notes: row.notes,
     items: all.slice(0, MAX_ITEMS_PER_EXPENSE).map((i) => ({
@@ -79,6 +85,24 @@ export function toTaggableExpense(row: ExpenseRow): TaggableExpense {
     items_count: all.length,
     items_truncated: all.length > MAX_ITEMS_PER_EXPENSE,
   };
+}
+
+/** Maps every row, skipping (and counting) those with an unreadable amount; logs only the id. */
+export function toTaggableExpenses(
+  rows: ExpenseRow[],
+): { expenses: TaggableExpense[]; skipped: number } {
+  const expenses: TaggableExpense[] = [];
+  let skipped = 0;
+  for (const row of rows) {
+    const expense = toTaggableExpense(row);
+    if (expense) {
+      expenses.push(expense);
+    } else {
+      skipped++;
+      console.warn(`tagging: skipping expense ${row.id}: amount is not numeric`);
+    }
+  }
+  return { expenses, skipped };
 }
 
 export interface TagMatch {
@@ -138,7 +162,7 @@ export function buildTaggingPrompt(
     "Regras: use apenas os slugs e os ids fornecidos; não invente tags; em `reasoning`, cite em uma frase o que na despesa (merchant, itens, valor, horário) justifica a tag; `confidence` vai de 0 a 1 — na dúvida, não devolva o match.",
     "Cada despesa traz `items`, com `description`, `quantity`, `unit_price` e `total` por item (qualquer um pode ser null). Para tags sobre compra em quantidade, volume ou itens repetidos, julgue pela `quantity` e pelo `total` dos itens, não só pelo valor total da despesa. `items_count` é o total real de itens; se `items_truncated` for true, só os primeiros itens foram enviados e você não viu a lista inteira — nesse caso seja conservador.",
     `Tags:\n${JSON.stringify(tagList, null, 2)}`,
-    `Despesas:\n${JSON.stringify(expenses, null, 2)}`,
+    `Despesas:\n${JSON.stringify(expenses)}`,
   ].join("\n\n");
 }
 
