@@ -127,3 +127,83 @@ export function parseTaggingResult(
   }
   return [...best.values()];
 }
+
+export class TaggingWindowError extends Error {}
+
+const ISO_DATE = /^\d{4}-\d{2}-\d{2}$/;
+
+function parseIsoDate(value: unknown, field: string): string {
+  if (typeof value !== "string" || !ISO_DATE.test(value)) {
+    throw new TaggingWindowError(`${field} must be a YYYY-MM-DD date`);
+  }
+  const ms = Date.parse(`${value}T00:00:00Z`);
+  if (!Number.isFinite(ms) || new Date(ms).toISOString().slice(0, 10) !== value) {
+    throw new TaggingWindowError(`${field} is not a real calendar date: ${value}`);
+  }
+  return value;
+}
+
+/**
+ * Resolves the tagging window from the request body. Missing bounds default
+ * to today and `windowDays` before the end; anything supplied must be a real
+ * YYYY-MM-DD date with start <= end, otherwise it throws TaggingWindowError.
+ */
+export function resolveTaggingWindow(
+  periodStart: unknown,
+  periodEnd: unknown,
+  now: Date,
+  windowDays: number,
+): { start: string; end: string } {
+  const end = periodEnd === undefined
+    ? now.toISOString().slice(0, 10)
+    : parseIsoDate(periodEnd, "period_end");
+  const start = periodStart === undefined
+    ? new Date(Date.parse(`${end}T00:00:00Z`) - windowDays * 86_400_000).toISOString().slice(0, 10)
+    : parseIsoDate(periodStart, "period_start");
+  if (start > end) {
+    throw new TaggingWindowError(`period_start (${start}) must not be after period_end (${end})`);
+  }
+  return { start, end };
+}
+
+/**
+ * Reads every row of a query that PostgREST would otherwise cut at its row
+ * cap. `fetchPage` receives an inclusive [from, to] range; a short page ends
+ * the walk. The query must use a stable ordering or pages can overlap.
+ */
+export async function fetchAllPages<T>(
+  fetchPage: (
+    from: number,
+    to: number,
+  ) => PromiseLike<{ data: T[] | null; error: { message: string } | null }>,
+  pageSize: number,
+): Promise<T[]> {
+  const all: T[] = [];
+  for (let from = 0;; from += pageSize) {
+    const { data, error } = await fetchPage(from, from + pageSize - 1);
+    if (error) throw new Error(`page starting at ${from} failed: ${error.message}`);
+    const page = data ?? [];
+    all.push(...page);
+    if (page.length < pageSize) return all;
+  }
+}
+
+/** Runs every batch, isolating failures so one bad batch does not stop the rest. */
+export async function runBatches<B, R>(
+  batches: B[],
+  run: (batch: B) => Promise<R>,
+): Promise<{ results: R[]; failed: number; firstError: string | null }> {
+  const results: R[] = [];
+  let failed = 0;
+  let firstError: string | null = null;
+  for (const batch of batches) {
+    try {
+      results.push(await run(batch));
+    } catch (err) {
+      failed++;
+      firstError ??= err instanceof Error ? err.message : String(err);
+      console.error("tagging batch failed:", err);
+    }
+  }
+  return { results, failed, firstError };
+}

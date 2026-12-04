@@ -36,11 +36,18 @@ import {
 import {
   buildTaggingPrompt,
   chunk,
+  fetchAllPages,
   parseTaggingResult,
+  resolveTaggingWindow,
+  runBatches,
   type TaggableExpense,
   type TaggableTag,
   TAGGING_SCHEMA,
+  TaggingWindowError,
 } from "./tagging.ts";
+
+/** Below PostgREST's 1000-row cap, so every page comes back full. */
+const EXPENSE_PAGE_SIZE = 500;
 
 const BOT_TOKEN = Deno.env.get("TELEGRAM_BOT_TOKEN")!;
 const CHAT_ID = Deno.env.get("TELEGRAM_ALLOWED_CHAT_IDS")!.split(",")[0].trim();
@@ -346,6 +353,15 @@ interface ExpenseRow {
   expense_items: { description: string }[] | null;
 }
 
+interface TaggingSummary {
+  tags: number;
+  expenses: number;
+  /** Matches sent to the upsert; already-existing pairs are ignored, so rows actually written can be fewer. */
+  matched: number;
+  failed_batches: number;
+  first_error: string | null;
+}
+
 /**
  * Applies approved behavior tags to the expenses of a window. Re-running a
  * window is harmless: a (expense, tag) pair that already exists is left
@@ -357,7 +373,7 @@ async function tagExpenses(
   windowStart: string,
   windowEnd: string,
   provider: Provider,
-): Promise<{ tags: number; expenses: number; applied: number }> {
+): Promise<TaggingSummary> {
   const { data: tagRows, error: tagError } = await supabase
     .from("behavior_tags")
     .select("id, slug, name, description, trigger_pattern, example_items")
@@ -365,20 +381,30 @@ async function tagExpenses(
   if (tagError) throw new Error(`approved tags query failed: ${tagError.message}`);
 
   const tags = (tagRows ?? []) as (TaggableTag & { id: string })[];
-  if (tags.length === 0) return { tags: 0, expenses: 0, applied: 0 };
+  if (tags.length === 0) {
+    return { tags: 0, expenses: 0, matched: 0, failed_batches: 0, first_error: null };
+  }
   const tagIdBySlug = new Map(tags.map((t) => [t.slug, t.id]));
 
-  const { data: expenseRows, error: expenseError } = await supabase
-    .from("expenses")
-    .select(
-      "id, transaction_time, merchant, amount, notes, categories(name), expense_items(description)",
-    )
-    .gte("transaction_time", `${windowStart}T00:00:00Z`)
-    .lt("transaction_time", new Date(Date.parse(`${windowEnd}T00:00:00Z`) + 86_400_000).toISOString())
-    .order("transaction_time");
-  if (expenseError) throw new Error(`expenses query failed: ${expenseError.message}`);
+  const windowUpper = new Date(Date.parse(`${windowEnd}T00:00:00Z`) + 86_400_000).toISOString();
+  const expenseRows = await fetchAllPages<ExpenseRow>(
+    (from, to) =>
+      supabase
+        .from("expenses")
+        .select(
+          "id, transaction_time, merchant, amount, notes, categories(name), expense_items(description)",
+        )
+        .gte("transaction_time", `${windowStart}T00:00:00Z`)
+        .lt("transaction_time", windowUpper)
+        .order("transaction_time")
+        .order("id")
+        .range(from, to) as unknown as PromiseLike<
+          { data: ExpenseRow[] | null; error: { message: string } | null }
+        >,
+    EXPENSE_PAGE_SIZE,
+  );
 
-  const expenses: TaggableExpense[] = ((expenseRows ?? []) as unknown as ExpenseRow[]).map((e) => ({
+  const expenses: TaggableExpense[] = expenseRows.map((e) => ({
     id: e.id,
     transaction_time: e.transaction_time,
     merchant: e.merchant,
@@ -388,8 +414,9 @@ async function tagExpenses(
     items: (e.expense_items ?? []).map((i) => i.description),
   }));
 
-  let applied = 0;
-  for (const batch of chunk(expenses, TAGGING_BATCH_SIZE)) {
+  // A failing batch (model/network error, invalid JSON, upsert error) is
+  // counted and skipped so it cannot starve the batches after it.
+  const outcome = await runBatches(chunk(expenses, TAGGING_BATCH_SIZE), async (batch) => {
     const matches = await callModel(
       provider,
       buildTaggingPrompt(tags, batch),
@@ -397,16 +424,22 @@ async function tagExpenses(
       TAGGING_SCHEMA,
       (content) => parseTaggingResult(content, tagIdBySlug, new Set(batch.map((e) => e.id))),
     );
-    if (matches.length === 0) continue;
+    if (matches.length === 0) return 0;
 
     const { error } = await supabase
       .from("expense_behavior_tags")
       .upsert(matches, { onConflict: "expense_id,behavior_tag_id", ignoreDuplicates: true });
     if (error) throw new Error(`expense_behavior_tags upsert failed: ${error.message}`);
-    applied += matches.length;
-  }
+    return matches.length;
+  });
 
-  return { tags: tags.length, expenses: expenses.length, applied };
+  return {
+    tags: tags.length,
+    expenses: expenses.length,
+    matched: outcome.results.reduce((sum, n) => sum + n, 0),
+    failed_batches: outcome.failed,
+    first_error: outcome.firstError,
+  };
 }
 
 async function notify(result: AnalysisResult, period: Period): Promise<boolean> {
@@ -498,10 +531,21 @@ Deno.serve(async (req) => {
     }
 
     if (body.mode === "tagging") {
-      const end = body.period_end ?? now.toISOString().slice(0, 10);
-      const start = body.period_start ??
-        new Date(Date.parse(`${end}T00:00:00Z`) - TAGGING_WINDOW_DAYS * 86_400_000)
-          .toISOString().slice(0, 10);
+      let start: string;
+      let end: string;
+      try {
+        ({ start, end } = resolveTaggingWindow(
+          body.period_start,
+          body.period_end,
+          now,
+          TAGGING_WINDOW_DAYS,
+        ));
+      } catch (err) {
+        if (err instanceof TaggingWindowError) {
+          return Response.json({ error: err.message }, { status: 400 });
+        }
+        throw err;
+      }
       return Response.json({ window: { start, end }, ...(await tagExpenses(start, end, provider)) });
     }
 

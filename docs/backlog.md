@@ -17,6 +17,14 @@ de `process-receipts`. Ocorrência única até agora, sem recorrência observada
 Fica registrado para observar se volta a ocorrer; investigar a causa raiz (rotação do Vault em voo?
 isolate reciclando no momento exato do tick?) é trabalho futuro, fora do escopo desta mudança.
 
+### Lotes de tagging com falha não são retentados sozinhos
+Início: 2026-12-04.
+
+Depois da correção da revisão do #9, um lote que falha é contado (`failed_batches`) e pulado, mas nada
+o reprocessa: quem vê `failed_batches > 0` precisa reexecutar a janela (inofensivo, pares existentes são
+ignorados). Também em aberto: o prompt de tagging manda `notes` e itens das despesas ao provedor do modelo
+(Gemini free tier por padrão) — documentado no README da função, sem opção de omitir esses campos.
+
 ### Passos de conferência duplicados entre `ci.yml` e `deploy.yml`
 Início: 2026-12-04.
 
@@ -27,6 +35,13 @@ real; ficou fora do PR do CI de propósito, para não arriscar o deploy. Ao unif
 o `deno check`.
 
 ## Resolvidos
+
+### Achados da revisão do #9 (tagging)
+Início: 2026-12-04. Fim: 2026-12-04.
+
+Paginação da consulta de despesas (corte de 1000 linhas do PostgREST), isolamento de falha por lote,
+validação das datas do modo `tagging` e `applied` renomeado para `matched`. Detalhes no
+`docs/history/CHANGELOG.md` e no README de `analyze-expenses`. Não verificado contra Gemini nem banco real.
 
 ### Lembrete diário e `/revisar` concordam sobre o que é "revisável"
 Início: 2026-10-13. Fim: 2026-10-13.
