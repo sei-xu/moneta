@@ -139,7 +139,7 @@ O deploy sai do **push de uma tag `v*`** (`.github/workflows/deploy.yml`) — ne
 
 - **Secrets** no repositório (Settings → Secrets and variables → Actions): `SUPABASE_ACCESS_TOKEN`, `SUPABASE_PROJECT_REF`, `SUPABASE_DB_PASSWORD`. O primeiro deploy por tag só vai provar que os três funcionam.
 - **Environment `production`**: o GitHub o cria sozinho na primeira execução, sem regras. Para exigir aprovação manual antes do `db push` (que em produção não tem volta, sem migrations `Down`), crie-o em Settings → Environments e marque "Required reviewers".
-- **CLI fixado**: o passo `setup-cli` usa uma versão exata (hoje `2.115.0`), e `db push` leva `--linked`. Com `latest`, o CLI do CI assumiu a stack local e falhou em `127.0.0.1`. Suba a versão de propósito, verificando o `db push --linked` antes.
+- **CLI fixado**: o passo `setup-cli` usa uma versão exata (hoje `2.115.0`), e `db push` leva `--linked`. Com `latest`, o CLI do CI assumiu a stack local e falhou em `127.0.0.1`. Suba a versão de propósito, verificando a flag antes: em CLIs mais novos o projeto remoto é `--remote`. Um passo "Simular migrations" (`db push --linked --dry-run`) roda antes de aplicar.
 - **Histórico de migrations**: regularizado em 2026-12-04 (`supabase migration list --linked` sem pendências). Uma migration nova só entra em produção pelo `db push` do deploy; se uma for aplicada à mão no SQL Editor, registre-a com `supabase migration repair --status applied <versão>` para o próximo `db push` não tentar reaplicá-la.
 - **Função nova**: adicione o nome ao laço do passo "Implantar Edge Functions" no workflow.
 - O deploy manual por CLI (`supabase functions deploy <name>`, `supabase db push --linked`, SQL Editor) continua possível como alternativa.
