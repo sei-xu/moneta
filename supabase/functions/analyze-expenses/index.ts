@@ -40,10 +40,12 @@ import {
   parseTaggingResult,
   resolveTaggingWindow,
   runBatches,
+  type ExpenseRow,
   type TaggableExpense,
   type TaggableTag,
   TAGGING_SCHEMA,
   TaggingWindowError,
+  toTaggableExpense,
 } from "./tagging.ts";
 
 /** Below PostgREST's 1000-row cap, so every page comes back full. */
@@ -343,16 +345,6 @@ async function promoteTaxonomyCandidates(
   return promoted;
 }
 
-interface ExpenseRow {
-  id: string;
-  transaction_time: string;
-  merchant: string | null;
-  amount: number;
-  notes: string | null;
-  categories: { name: string } | null;
-  expense_items: { description: string }[] | null;
-}
-
 interface TaggingSummary {
   tags: number;
   expenses: number;
@@ -392,7 +384,7 @@ async function tagExpenses(
       supabase
         .from("expenses")
         .select(
-          "id, transaction_time, merchant, amount, notes, categories(name), expense_items(description)",
+          "id, transaction_time, merchant, amount, notes, categories(name), expense_items(description, quantity, unit_price, total)",
         )
         .gte("transaction_time", `${windowStart}T00:00:00Z`)
         .lt("transaction_time", windowUpper)
@@ -404,15 +396,7 @@ async function tagExpenses(
     EXPENSE_PAGE_SIZE,
   );
 
-  const expenses: TaggableExpense[] = expenseRows.map((e) => ({
-    id: e.id,
-    transaction_time: e.transaction_time,
-    merchant: e.merchant,
-    amount: e.amount,
-    category: e.categories?.name ?? null,
-    notes: e.notes,
-    items: (e.expense_items ?? []).map((i) => i.description),
-  }));
+  const expenses: TaggableExpense[] = expenseRows.map(toTaggableExpense);
 
   // A failing batch (model/network error, invalid JSON, upsert error) is
   // counted and skipped so it cannot starve the batches after it.

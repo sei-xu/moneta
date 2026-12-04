@@ -12,8 +12,11 @@ import {
   fetchAllPages,
   parseTaggingResult,
   resolveTaggingWindow,
+  MAX_ITEMS_PER_EXPENSE,
   runBatches,
   TaggingWindowError,
+  toNumeric,
+  toTaggableExpense,
 } from "./tagging.ts";
 
 const tags = new Map([["delivery-noturno", "tag-1"], ["presente", "tag-2"]]);
@@ -90,7 +93,7 @@ Deno.test("chunk splits in order, with a short last batch", () => {
 Deno.test("buildTaggingPrompt carries both the tags and the expenses", () => {
   const prompt = buildTaggingPrompt(
     [{ slug: "presente", name: "Presente", description: null, trigger_pattern: "compra para terceiros", example_items: [] }],
-    [{ id: "e1", transaction_time: "2026-11-02T23:10:00Z", merchant: "iFood", amount: 42, category: null, notes: null, items: [] }],
+    [{ id: "e1", transaction_time: "2026-11-02T23:10:00Z", merchant: "iFood", amount: 42, category: null, notes: null, items: [], items_count: 0, items_truncated: false }],
   );
   assertStringIncludes(prompt, "compra para terceiros");
   assertStringIncludes(prompt, "iFood");
@@ -178,4 +181,86 @@ Deno.test("runBatches keeps going after a failed batch and reports the first err
 Deno.test("runBatches reports no error when every batch succeeds", async () => {
   const out = await runBatches([1], async (n) => n);
   assertEquals(out, { results: [1], failed: 0, firstError: null });
+});
+
+Deno.test("toNumeric accepts numbers and numeric strings, and maps everything else to null", () => {
+  assertEquals(toNumeric(3), 3);
+  assertEquals(toNumeric("12.50"), 12.5);
+  assertEquals(toNumeric("0.500"), 0.5);
+  assertEquals(toNumeric(0), 0);
+  assertEquals(toNumeric(null), null);
+  assertEquals(toNumeric(undefined), null);
+  assertEquals(toNumeric(""), null);
+  assertEquals(toNumeric("abc"), null);
+  assertEquals(toNumeric(NaN), null);
+});
+
+const baseRow = {
+  id: "e1",
+  transaction_time: "2026-11-02T12:00:00Z",
+  merchant: "Mercado",
+  amount: 100,
+  notes: null,
+  categories: { name: "Alimentação" },
+};
+
+Deno.test("toTaggableExpense maps item quantity, unit price and total from string, number and null", () => {
+  const out = toTaggableExpense({
+    ...baseRow,
+    expense_items: [
+      { description: "Banana", quantity: "12", unit_price: "1.50", total: "18.00" },
+      { description: "Chocolate", quantity: 3, unit_price: 5, total: 15 },
+      { description: "Sacola", quantity: null, unit_price: null, total: null },
+    ],
+  });
+  assertEquals(out.category, "Alimentação");
+  assertEquals(out.items, [
+    { description: "Banana", quantity: 12, unit_price: 1.5, total: 18 },
+    { description: "Chocolate", quantity: 3, unit_price: 5, total: 15 },
+    { description: "Sacola", quantity: null, unit_price: null, total: null },
+  ]);
+  assertEquals(out.items_count, 3);
+  assertEquals(out.items_truncated, false);
+});
+
+Deno.test("toTaggableExpense handles an expense with no items and a numeric-string amount", () => {
+  const a = toTaggableExpense({ ...baseRow, amount: "42.90", categories: null, expense_items: null });
+  assertEquals(a.items, []);
+  assertEquals(a.items_count, 0);
+  assertEquals(a.items_truncated, false);
+  assertEquals(a.amount, 42.9);
+  assertEquals(a.category, null);
+  assertEquals(toTaggableExpense({ ...baseRow, expense_items: [] }).items, []);
+});
+
+Deno.test("toTaggableExpense caps items per expense and reports the real count", () => {
+  const many = Array.from({ length: MAX_ITEMS_PER_EXPENSE + 25 }, (_, i) => ({
+    description: `item ${i}`,
+    quantity: 1,
+    unit_price: 1,
+    total: 1,
+  }));
+  const out = toTaggableExpense({ ...baseRow, expense_items: many });
+  assertEquals(out.items.length, MAX_ITEMS_PER_EXPENSE);
+  assertEquals(out.items[0].description, "item 0");
+  assertEquals(out.items_count, MAX_ITEMS_PER_EXPENSE + 25);
+  assertEquals(out.items_truncated, true);
+
+  const exact = toTaggableExpense({ ...baseRow, expense_items: many.slice(0, MAX_ITEMS_PER_EXPENSE) });
+  assertEquals(exact.items_truncated, false);
+});
+
+Deno.test("buildTaggingPrompt sends item quantity and total and explains how to use them", () => {
+  const expense = toTaggableExpense({
+    ...baseRow,
+    expense_items: [{ description: "Banana prata", quantity: "12", unit_price: "1.5", total: "18" }],
+  });
+  const prompt = buildTaggingPrompt([], [expense]);
+  assertStringIncludes(prompt, "Banana prata");
+  assertStringIncludes(prompt, '"quantity": 12');
+  assertStringIncludes(prompt, '"unit_price": 1.5');
+  assertStringIncludes(prompt, '"total": 18');
+  assertStringIncludes(prompt, "items_truncated");
+  assertStringIncludes(prompt, "quantidade");
+  assertStringIncludes(prompt, "na dúvida, não devolva");
 });

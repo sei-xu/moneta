@@ -10,6 +10,13 @@ export interface TaggableTag {
   example_items: unknown;
 }
 
+export interface TaggableItem {
+  description: string;
+  quantity: number | null;
+  unit_price: number | null;
+  total: number | null;
+}
+
 export interface TaggableExpense {
   id: string;
   transaction_time: string;
@@ -17,7 +24,61 @@ export interface TaggableExpense {
   amount: number;
   category: string | null;
   notes: string | null;
-  items: string[];
+  /** At most MAX_ITEMS_PER_EXPENSE entries; `items_count` is the real number. */
+  items: TaggableItem[];
+  items_count: number;
+  items_truncated: boolean;
+}
+
+/** One `expenses` row as PostgREST returns it with the embeds used by tagging. */
+export interface ExpenseRow {
+  id: string;
+  transaction_time: string;
+  merchant: string | null;
+  amount: number | string;
+  notes: string | null;
+  categories: { name: string } | null;
+  expense_items:
+    | {
+      description: string;
+      quantity: number | string | null;
+      unit_price: number | string | null;
+      total: number | string | null;
+    }[]
+    | null;
+}
+
+/** Keeps a receipt with hundreds of lines from blowing up a 40-expense prompt. */
+export const MAX_ITEMS_PER_EXPENSE = 50;
+
+/** PostgREST may serialise `numeric` as a number or as a string; anything unusable becomes null. */
+export function toNumeric(value: unknown): number | null {
+  if (typeof value === "number") return Number.isFinite(value) ? value : null;
+  if (typeof value === "string" && value.trim() !== "") {
+    const n = Number(value);
+    return Number.isFinite(n) ? n : null;
+  }
+  return null;
+}
+
+export function toTaggableExpense(row: ExpenseRow): TaggableExpense {
+  const all = row.expense_items ?? [];
+  return {
+    id: row.id,
+    transaction_time: row.transaction_time,
+    merchant: row.merchant,
+    amount: toNumeric(row.amount) ?? 0,
+    category: row.categories?.name ?? null,
+    notes: row.notes,
+    items: all.slice(0, MAX_ITEMS_PER_EXPENSE).map((i) => ({
+      description: i.description,
+      quantity: toNumeric(i.quantity),
+      unit_price: toNumeric(i.unit_price),
+      total: toNumeric(i.total),
+    })),
+    items_count: all.length,
+    items_truncated: all.length > MAX_ITEMS_PER_EXPENSE,
+  };
 }
 
 export interface TagMatch {
@@ -75,6 +136,7 @@ export function buildTaggingPrompt(
     "Você é a Monēta. Abaixo estão tags comportamentais já aprovadas pelo usuário e uma lista de despesas.",
     "Para cada despesa que claramente se encaixa no trigger_pattern de uma tag, devolva um match. Uma despesa pode ter várias tags ou nenhuma.",
     "Regras: use apenas os slugs e os ids fornecidos; não invente tags; em `reasoning`, cite em uma frase o que na despesa (merchant, itens, valor, horário) justifica a tag; `confidence` vai de 0 a 1 — na dúvida, não devolva o match.",
+    "Cada despesa traz `items`, com `description`, `quantity`, `unit_price` e `total` por item (qualquer um pode ser null). Para tags sobre compra em quantidade, volume ou itens repetidos, julgue pela `quantity` e pelo `total` dos itens, não só pelo valor total da despesa. `items_count` é o total real de itens; se `items_truncated` for true, só os primeiros itens foram enviados e você não viu a lista inteira — nesse caso seja conservador.",
     `Tags:\n${JSON.stringify(tagList, null, 2)}`,
     `Despesas:\n${JSON.stringify(expenses, null, 2)}`,
   ].join("\n\n");
