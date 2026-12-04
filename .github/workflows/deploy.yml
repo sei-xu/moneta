@@ -92,14 +92,17 @@ jobs:
 
       - uses: supabase/setup-cli@689adcfb80d947100a1eab127289b97d1fb07b13 # v3.2.0
         with:
-          version: latest
+          # Pinned: the CLI's default target changed between releases (a newer
+          # one assumes the local stack unless told otherwise), which made
+          # `db push` try 127.0.0.1 in CI. Bump deliberately, not by `latest`.
+          version: 2.115.0
 
       - name: Linkar o projeto
         run: supabase link --project-ref "$SUPABASE_PROJECT_REF"
 
       # Migrations antes das funções: as funções podem depender do schema novo.
       - name: Aplicar migrations
-        run: supabase db push --yes
+        run: supabase db push --linked --yes
 
       # Todas usam --no-verify-jwt (autenticam por secret de webhook/worker,
       # não pelo JWT do Supabase). `_shared` é código compartilhado, não função.
