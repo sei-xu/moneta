@@ -25,6 +25,15 @@ o reprocessa: quem vê `failed_batches > 0` precisa reexecutar a janela (inofens
 ignorados). Também em aberto: o prompt de tagging manda `notes` e itens das despesas ao provedor do modelo
 (Gemini free tier por padrão) — documentado no README da função, sem opção de omitir esses campos.
 
+### Passos de conferência duplicados entre `ci.yml` e `deploy.yml`
+Início: 2026-12-04.
+
+O job "Conferência" do `deploy.yml` e o job `checks` do `ci.yml` repetem os mesmos passos (npm ci, Vitest,
+build, `deno test`), e só o CI roda `deno check` das funções. Unificar num workflow reutilizável
+(`workflow_call`) ou fazer o deploy depender do CI exige mexer no `deploy.yml`, que só se prova numa tag
+real; ficou fora do PR do CI de propósito, para não arriscar o deploy. Ao unificar, o deploy passa a herdar
+o `deno check`.
+
 ## Resolvidos
 
 ### Achados da revisão do #9 (tagging)
@@ -54,3 +63,13 @@ aplica as `behavior_tags` aprovadas às despesas (`source='ai'`, com `confidence
 do modo `weekly` e sob demanda no modo `tagging` (backfill). Fica em aberto, deliberadamente: aplicar ou
 corrigir tags à mão (app/Telegram) e uma forma de lembrar que uma tag foi removida de propósito — hoje
 apagar uma linha errada permite que o próximo run a proponha de novo.
+
+### O deploy por tag nunca tinha rodado de verdade
+Início: 2026-12-03. Fim: 2026-12-04.
+
+O workflow do PR #8 foi mergeado sem nunca ter sido executado: os secrets não existiam, o histórico de
+migrations do Supabase estava incompleto (as migrations `20260724000011` e `20260930000001` a `…06`
+aplicadas à mão sem registro, e `…07` a `…09` nem aplicadas em produção) e, na primeira tag (`v1.1.0`),
+o CLI `latest` do CI assumiu a stack local no `db push`. Resolvido: secrets criados, histórico
+regularizado com `migration repair`, as três migrations aplicadas, e o CLI fixado em `2.115.0` com
+`--linked` explícito. Segue em aberto só a prova de ponta a ponta, que depende de uma tag nova.
