@@ -17,6 +17,15 @@ de `process-receipts`. Ocorrência única até agora, sem recorrência observada
 Fica registrado para observar se volta a ocorrer; investigar a causa raiz (rotação do Vault em voo?
 isolate reciclando no momento exato do tick?) é trabalho futuro, fora do escopo desta mudança.
 
+### Passos de conferência duplicados entre `ci.yml` e `deploy.yml`
+Início: 2026-12-04.
+
+O job "Conferência" do `deploy.yml` e o job `checks` do `ci.yml` repetem os mesmos passos (npm ci, Vitest,
+build, `deno test`), e só o CI roda `deno check` das funções. Unificar num workflow reutilizável
+(`workflow_call`) ou fazer o deploy depender do CI exige mexer no `deploy.yml`, que só se prova numa tag
+real; ficou fora do PR do CI de propósito, para não arriscar o deploy. Ao unificar, o deploy passa a herdar
+o `deno check`.
+
 ## Resolvidos
 
 ### Lembrete diário e `/revisar` concordam sobre o que é "revisável"
