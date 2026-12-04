@@ -95,12 +95,18 @@ jobs:
           # Pinned: the CLI's default target changed between releases (a newer
           # one assumes the local stack unless told otherwise), which made
           # `db push` try 127.0.0.1 in CI. Bump deliberately, not by `latest`.
+          # Newer CLIs name the remote-project flag `--remote` (run 47258570548
+          # with `latest` failed with "Target: local stack ... pass --remote"),
+          # so whoever raises this pin from 2.115.0 must check the flag first.
           version: 2.115.0
 
       - name: Linkar o projeto
         run: supabase link --project-ref "$SUPABASE_PROJECT_REF"
 
       # Migrations antes das funções: as funções podem depender do schema novo.
+      - name: Simular migrations
+        run: supabase db push --linked --dry-run
+
       - name: Aplicar migrations
         run: supabase db push --linked --yes
 
